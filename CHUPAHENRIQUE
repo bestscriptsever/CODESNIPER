@@ -1,0 +1,2080 @@
+-- Code Sniper - Steal a Brainrot (client-side). Compact build, comments stripped.
+-- Keys: E = arm (auto redeem + manual mode + auto submit), Q = clear the code box. Source = exact name in CFG.sources.
+local CFG = {
+sources = { "SpyderSammy" }, -- exact names (case-insensitive, "@" and ":" ignored)
+matchDisplayName = false, -- chat only: also compare Player.DisplayName (NOT unique -> spoofable)
+anySender = false, -- accept any sender (chat and feed)
+banner = true, -- accept avatar+word banner rows that show no sender name (the game's own code feed)
+captureChat = true, -- chat of the source (exact name) is read as well as the on-screen banners
+crossWindow = 3, -- seconds: the same word from chat AND banner inside this window is one message
+bannerGrace = 2, -- a banner label that is new (or was blank) within this many seconds starts a lock
+bannerRows = { "TopNotification" }, -- MESSAGES ONLY: a banner row counts only under a container with one of these names (seen in-game: TopNotification/Template). HUD counters / timers / money never match. {} = learn any row (unsafe)
+bannerLettersOnly = true, -- a row of an unknown kind needs a letters-only word ("01:25", "3125M" never teach a row); rows of the learned kind may carry digits too ("SURF", "555")
+bannerMaxWords = 1, -- words per row before the kind of row is known (toasts, tooltips are longer)
+bannerLockedWords = 6, -- words per row once the kind of row is known
+bannerBurst = 3, -- distinct words from one old row inside 10 s also teach the row kind
+keyArm = "E", -- Enum.KeyCode name: toggles AUTO REDEEM + MANUAL MODE + AUTO SUBMIT together
+keyClear = "Q", -- Enum.KeyCode name: clears the round and the game's code box
+submitAfter = 3, -- words per code, clamped 1..5 (invalid -> 3)
+silence = 4, -- locked round: ignore source until this many seconds of silence
+partialTimeout = 20, -- incomplete round expires after this many seconds without a message
+manualTimeout = 0, -- manual mode: seconds of silence that drop the code; 0 = never (only Q or leaving the mode end it)
+manualEndOnOk = false, -- manual mode is endless: the game's OK does NOT end the code (true: an OK ends it, next word starts a new one)
+dedupeWindow = 0.25, -- same text, same channel, closer than this -> ignored
+upper = true,
+joiner = "",
+autoRedeem = true, -- write the assembled code into the game's box live
+autoSubmit = true, -- click redeem once when the code is complete
+submitDelay = 0.0001, -- seconds between writing the code and clicking Submit; below one frame = same frame
+manual = false, -- MANUAL MODE: one submit per word with the code accumulated so far, no word limit
+}
+local Core = {}
+Core.__index = Core
+Core.DEFAULTS = CFG
+local function trim(s)
+return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+local ENTITIES = { amp = "&", lt = "<", gt = ">", quot = '"', apos = "'", nbsp = " " }
+local function decodeEntity(e)
+local v = ENTITIES[e]
+if v then
+return v
+end
+local num
+local two = e:sub(1, 2)
+if two == "#x" or two == "#X" then
+num = tonumber(e:sub(3), 16)
+elseif e:sub(1, 1) == "#" then
+num = tonumber(e:sub(2))
+end
+if num then
+if num > 0 and num < 128 then
+return string.char(num)
+end
+return " "
+end
+return nil -- unknown entity: leave untouched
+end
+function Core.stripTags(text)
+local s = tostring(text == nil and "" or text)
+return (s:gsub("</?%a[^<>]*>", ""))
+end
+function Core.clampN(n)
+if type(n) == "string" then
+if n:lower() == "inf" then
+return math.huge
+end
+n = tonumber(n)
+end
+if type(n) ~= "number" or n ~= n then
+return 3
+end
+if n == math.huge then
+return math.huge
+end
+n = math.floor(n)
+if n < 1 then
+return 1
+elseif n > 5 then
+return 5
+end
+return n
+end
+function Core.normalizeName(s)
+if type(s) ~= "string" then
+return ""
+end
+s = s:gsub("[@:]", "")
+return trim(s)
+end
+function Core.matchName(s, list)
+local n = Core.normalizeName(s):lower()
+if n == "" or type(list) ~= "table" then
+return false
+end
+for _, entry in ipairs(list) do
+if Core.normalizeName(entry):lower() == n then
+return true, entry
+end
+end
+return false
+end
+function Core.stripSender(text, list)
+local plain = trim(Core.stripTags(text))
+if type(list) ~= "table" then
+return plain, false
+end
+local lower = plain:lower()
+local start = (lower:sub(1, 1) == "@") and 2 or 1
+for _, entry in ipairs(list) do
+local name = Core.normalizeName(entry):lower()
+if name ~= "" and lower:sub(start, start + #name - 1) == name then
+local rest = plain:sub(start + #name):match("^%s*:%s*(.*)$")
+if rest then
+return rest, true
+end
+end
+end
+return plain, false
+end
+function Core.words(text, cfg)
+cfg = cfg or CFG
+local plain = Core.stripTags(text):gsub("&(#?%w+);", decodeEntity)
+local out, censored = {}, false
+for token in plain:gmatch("%S+") do
+if token:find("#", 1, true) and not token:find("%w") then
+censored = true
+else
+for w in token:gmatch("[A-Za-z0-9]+") do
+if cfg.upper then
+w = w:upper()
+end
+out[#out + 1] = w
+end
+end
+end
+return out, censored
+end
+function Core.new(cfg)
+local c = {}
+for k, v in pairs(CFG) do
+c[k] = v
+end
+if type(cfg) == "table" then
+for k, v in pairs(cfg) do
+c[k] = v
+end
+end
+local srcs = {}
+if type(c.sources) == "table" then
+for i, s in ipairs(c.sources) do
+srcs[i] = s
+end
+end
+c.sources = srcs
+c.submitAfter = Core.clampN(c.submitAfter)
+if c.submitAfter == math.huge then
+c.manual = true
+end
+if c.manual then
+c.manual, c.submitAfter = true, math.huge
+end
+local self = setmetatable({ cfg = c, finiteN = 3 }, Core)
+self:reset()
+return self
+end
+function Core:getCode()
+return table.concat(self.words, self.cfg.joiner or "")
+end
+function Core:_clear()
+self.words = {}
+self.locked = false
+self.owner = nil
+self.censored = false
+end
+function Core:reset()
+self:_clear()
+self.lastMsgAt = nil
+self.seen = {}
+self.recent = {} -- channel -> words it delivered lately (cross-channel duplicate detection)
+end
+function Core:_takeRecent(src, w, t)
+local win = self.cfg.crossWindow or 3
+for ch, list in pairs(self.recent) do
+if ch ~= src then
+local i = 1
+while i <= #list do
+local e = list[i]
+if t - e.t >= win then
+table.remove(list, i)
+elseif e.w == w then
+table.remove(list, i)
+return true
+else
+i = i + 1
+end
+end
+end
+end
+return false
+end
+function Core:_noteRecent(src, ws, t)
+local list = self.recent[src]
+if not list then
+list = {}
+self.recent[src] = list
+end
+for _, w in ipairs(ws) do
+list[#list + 1] = { w = w, t = t }
+end
+while #list > 40 do
+table.remove(list, 1)
+end
+end
+local function silenceLimit(cfg)
+if cfg.manual then
+local m = cfg.manualTimeout or 0
+return m > 0 and m or math.huge
+end
+return cfg.partialTimeout
+end
+function Core:isOpen(t)
+return #self.words > 0
+and not self.locked
+and self.lastMsgAt ~= nil
+and (t - self.lastMsgAt) < silenceLimit(self.cfg)
+end
+function Core:setSubmitAfter(n)
+local v = Core.clampN(n)
+if v == math.huge then
+self:setManual(true)
+return v
+end
+if self.cfg.manual then
+self.cfg.manual = false -- leaving INF leaves the manual mode; the words stay
+self.cfg.submitAfter = v
+self.locked = false
+return v
+end
+if v ~= self.cfg.submitAfter then
+self.cfg.submitAfter = v
+self:reset()
+end
+return v
+end
+function Core:endRound()
+self:_clear()
+self.lastMsgAt = nil
+end
+function Core:setManual(on)
+on = on and true or false
+if on == (self.cfg.manual and true or false) then
+return
+end
+self.cfg.manual = on
+if on then
+self.finiteN = self.cfg.submitAfter
+self.cfg.submitAfter = math.huge
+else
+self.cfg.submitAfter = self.finiteN or 3
+end
+self.locked = false
+end
+function Core:setAutoSubmit(on)
+self.cfg.autoSubmit = on and true or false
+if not self.cfg.autoSubmit then
+self.locked = false -- with AUTO SUBMIT off the round never locks
+end
+end
+function Core:_res(event, submit)
+return {
+event = event, -- word | submit | censored | dup | locked | other | empty
+box = self:getCode(), -- code that belongs in the game's box right now
+submit = submit, -- string only on the single message that completes a round
+count = #self.words,
+n = self.cfg.submitAfter,
+manual = self.cfg.manual and true or false, -- no word limit: n is not used
+owner = self.owner,
+locked = self.locked,
+censored = self.censored,
+}
+end
+function Core:feed(text, t, src)
+local cfg = self.cfg
+src = src or "chat"
+t = tonumber(t) or 0
+text = tostring(text == nil and "" or text)
+local seen = self.seen[src]
+if seen and seen.text == text and (t - seen.t) < cfg.dedupeWindow then
+seen.t = t
+return self:_res("dup")
+end
+self.seen[src] = { text = text, t = t }
+if self.locked then
+if cfg.autoSubmit and (t - self.lastMsgAt) < cfg.silence then
+self.lastMsgAt = t
+return self:_res("locked")
+end
+self:_clear()
+end
+if (#self.words > 0 or self.censored) and self.lastMsgAt and (t - self.lastMsgAt) >= silenceLimit(cfg) then
+self:_clear()
+end
+local body = Core.stripSender(text, cfg.sources)
+local ws, censored = Core.words(body, cfg)
+if #ws == 0 and not censored then
+return self:_res("empty")
+end
+do
+local fresh = {}
+for _, w in ipairs(ws) do
+if not self:_takeRecent(src, w, t) then
+fresh[#fresh + 1] = w
+end
+end
+if #ws > 0 and #fresh == 0 then
+return self:_res("dup")
+end
+ws = fresh
+self:_noteRecent(src, ws, t)
+end
+local manual = cfg.manual and true or false
+local n = cfg.submitAfter -- math.huge in manual mode
+if #self.words >= n then
+self:_clear()
+end
+self.owner = src
+self.lastMsgAt = t
+if censored then
+self.censored = true
+end
+for _, w in ipairs(ws) do
+if #self.words >= n then
+break -- excess words of the same message are dropped
+end
+self.words[#self.words + 1] = w
+end
+if #ws == 0 then
+return self:_res("censored")
+end
+if cfg.autoSubmit and (manual or #self.words >= n) then
+if not manual then
+self.locked = true -- manual mode never locks: every word is a submit
+end
+return self:_res("submit", self:getCode())
+end
+return self:_res("word")
+end
+if not game then
+return Core
+end
+local startupOk, startupErr = pcall(function()
+pcall(function()
+warn("[CodeSniper] iniciando")
+end)
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TextChatService = game:GetService("TextChatService")
+local GuiService = game:GetService("GuiService")
+local RunService = game:GetService("RunService")
+local ENV
+do
+local ok, env = pcall(function()
+return getgenv()
+end)
+ENV = (ok and type(env) == "table") and env or _G
+end
+if type(ENV.CODE_SNIPER) == "table" and type(ENV.CODE_SNIPER.shutdown) == "function" then
+pcall(ENV.CODE_SNIPER.shutdown)
+end
+ENV.CODE_SNIPER = nil
+local core = Core.new(CFG)
+local cfg = core.cfg
+local alive = true
+local conns = {}
+local handle
+local function track(c)
+conns[#conns + 1] = c
+return c
+end
+local function disconnect(c)
+if c then
+pcall(function()
+c:Disconnect()
+end)
+end
+end
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+task.wait()
+LocalPlayer = Players.LocalPlayer
+end
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local ourGui, panel, titleBar
+local uiStatus, uiCode, uiPickBox, uiPickBtn, uiN
+local function inOurGui(inst)
+return ourGui ~= nil and inst:IsDescendantOf(ourGui)
+end
+local function lowerHas(s, keys)
+s = tostring(s):lower()
+for _, k in ipairs(keys) do
+if s:find(k, 1, true) then
+return true
+end
+end
+return false
+end
+local function alivePlayerGui(inst)
+return inst ~= nil and inst.Parent ~= nil and inst:IsDescendantOf(PlayerGui)
+end
+local function isVisible(gui)
+local cur, reached = gui, false
+while cur do
+if cur:IsA("GuiObject") then
+if not cur.Visible then
+return false
+end
+elseif cur:IsA("LayerCollector") then
+if not cur.Enabled then
+return false
+end
+reached = true
+break
+else
+break
+end
+cur = cur.Parent
+end
+if not reached then
+return false
+end
+local s = gui.AbsoluteSize
+return s.X > 0 and s.Y > 0
+end
+local function center(g)
+return g.AbsolutePosition + g.AbsoluteSize / 2
+end
+local statusText, codeText = "", ""
+local stats = { chatSeen = 0, chatSrc = 0, feedSeen = 0, feedSrc = 0, outside = 0 }
+local diagNote, pathName = "", "?"
+local lastIn = "" -- last text handed to the core, "feed LOVE"
+local lockNote = "" -- "Parent/Row": the kind of row that carries the banner words
+local uiProbe -- assigned once the box/button finders exist: "caixa ok · botão ok"
+local function refreshStatus()
+if not uiStatus then
+return
+end
+local probe = uiProbe and uiProbe() or ""
+if lockNote ~= "" then
+probe = probe .. " · fila " .. lockNote
+end
+if lastIn ~= "" then
+probe = probe .. " · ult " .. lastIn
+end
+local chatPart = cfg.captureChat and string.format("chat %d/%d", stats.chatSrc, stats.chatSeen) or "chat off"
+local text = string.format(
+"%s\n%s · %s · feed %d/%d%s\n%s",
+statusText, pathName, chatPart, stats.feedSrc, stats.feedSeen,
+stats.outside > 0 and (" · fora " .. stats.outside) or "", probe
+)
+if diagNote ~= "" then
+text = text .. "\n" .. diagNote
+end
+if uiStatus.Text ~= text then
+uiStatus.Text = text
+end
+end
+local function setStatus(s)
+statusText = s
+refreshStatus()
+end
+local function setCodeText(s)
+s = s or ""
+if s == codeText and uiCode and uiCode.Text ~= "" then
+return
+end
+codeText = s
+if uiCode then
+uiCode.Text = "BUFFER: " .. ((s == "") and "-" or s)
+end
+end
+local BOX_KEYS = { "code", "código", "codigo" }
+local BTN_KEYS = { "redeem", "submit", "claim", "resgatar", "enviar" }
+local pickedBox, pickedButton -- manual choice wins while the object exists
+local cachedBox, cachedButton, buttonFor
+local buttonScanAt, lastBoxScan = 0, 0
+local boxCands = setmetatable({}, { __mode = "k" })
+local guardConn
+local restoring, submitting = false, false
+local lastSubmitted, lastSubmitAt = "", -math.huge -- code of the latest click and when it happened
+local function guardActive()
+return cfg.autoRedeem and not cfg.manual and not submitting and core:isOpen(os.clock())
+end
+local function attachGuard(box)
+disconnect(guardConn)
+guardConn = nil
+if not box then
+return
+end
+guardConn = box:GetPropertyChangedSignal("Text"):Connect(function()
+if restoring or not alive then
+return
+end
+local want
+if guardActive() then
+want = core:getCode()
+end
+if want and box.Text ~= want then
+restoring = true
+pcall(function()
+box.Text = want
+end)
+restoring = false
+end
+end)
+end
+local function setCachedBox(box)
+if box == cachedBox then
+return
+end
+cachedBox = box
+cachedButton, buttonFor = nil, nil
+attachGuard(box)
+end
+local function noteBox(tb)
+if inOurGui(tb) then
+return
+end
+local p = tb.Parent
+if lowerHas(tb.PlaceholderText, BOX_KEYS) or lowerHas(tb.Name, BOX_KEYS) or (p ~= nil and lowerHas(p.Name, BOX_KEYS)) then
+boxCands[tb] = true
+end
+end
+local function scanBoxes()
+lastBoxScan = os.clock()
+for _, d in ipairs(PlayerGui:GetDescendants()) do
+if d.ClassName == "TextBox" then
+noteBox(d)
+end
+end
+end
+local function pickBestBox()
+local best, bestVis = nil, false
+if cachedBox and alivePlayerGui(cachedBox) then
+best, bestVis = cachedBox, isVisible(cachedBox)
+if bestVis then
+return best
+end
+end
+for tb in pairs(boxCands) do
+if tb ~= best and alivePlayerGui(tb) and not inOurGui(tb) then
+local vis = isVisible(tb)
+if not best or (vis and not bestVis) then
+best, bestVis = tb, vis
+if vis then
+break
+end
+end
+end
+end
+return best
+end
+local function getBox()
+if pickedBox then
+if alivePlayerGui(pickedBox) then
+setCachedBox(pickedBox)
+return pickedBox
+end
+pickedBox = nil
+end
+local best = pickBestBox()
+if not best and os.clock() - lastBoxScan > 2 then
+scanBoxes()
+best = pickBestBox()
+end
+setCachedBox(best)
+return best
+end
+local function textInside(o, depth)
+for _, ch in ipairs(o:GetChildren()) do
+local cn = ch.ClassName
+if (cn == "TextLabel" or cn == "TextButton") and lowerHas(ch.Text, BTN_KEYS) then
+return true
+end
+if depth > 1 and textInside(ch, depth - 1) then
+return true
+end
+end
+return false
+end
+local function findButton(box)
+local best, bestVis, bestDist, bestLevel
+local seen = {}
+local anc, level = box.Parent, 1
+while anc and level <= 5 do
+for _, d in ipairs(anc:GetDescendants()) do
+if not seen[d] and d:IsA("GuiButton") and not inOurGui(d) then
+seen[d] = true
+if
+lowerHas(d.Name, BTN_KEYS)
+or (d:IsA("TextButton") and lowerHas(d.Text, BTN_KEYS))
+or textInside(d, 2)
+then
+local vis = isVisible(d)
+local dist = (center(d) - center(box)).Magnitude
+local better = false
+if not best then
+better = true
+elseif vis ~= bestVis then
+better = vis
+elseif dist < bestDist - 0.5 then
+better = true
+elseif math.abs(dist - bestDist) <= 0.5 and level < bestLevel then
+better = true
+end
+if better then
+best, bestVis, bestDist, bestLevel = d, vis, dist, level
+end
+end
+end
+end
+if anc:IsA("LayerCollector") then
+break
+end
+anc = anc.Parent
+level = level + 1
+end
+return best
+end
+local function getButton(box, force)
+if pickedButton then
+if alivePlayerGui(pickedButton) then
+return pickedButton
+end
+pickedButton = nil
+end
+if cachedButton and buttonFor == box and alivePlayerGui(cachedButton) then
+return cachedButton
+end
+if not force and buttonFor == box and not cachedButton and os.clock() - buttonScanAt < 2 then
+return nil
+end
+buttonFor = box
+buttonScanAt = os.clock()
+cachedButton = findButton(box)
+return cachedButton
+end
+uiProbe = function()
+local box = getBox()
+local btn = pickedButton or (box and getButton(box, false)) or nil
+return string.format("caixa %s · botão %s", box and "ok" or "NAO", btn and "ok" or "NAO")
+end
+local function lowestCommonAncestor(a, b)
+local cur = a.Parent
+while cur do
+if b:IsDescendantOf(cur) then
+return cur
+end
+cur = cur.Parent
+end
+return nil
+end
+local function codeWindow()
+local box = pickedBox or cachedBox
+if not box or not alivePlayerGui(box) then
+return nil
+end
+local btn = pickedButton or cachedButton
+local root
+if btn and alivePlayerGui(btn) then
+root = lowestCommonAncestor(box, btn)
+end
+if not root or root:IsA("LayerCollector") then
+root = box.Parent
+end
+return root
+end
+local function writeBox(code)
+local box = getBox()
+if not box then
+return false
+end
+if box.Text ~= code then
+pcall(function()
+box.Text = code
+end)
+end
+return true
+end
+local function snapshotWindow()
+local snap = {}
+local root = codeWindow()
+if not root then
+return snap
+end
+local n = 0
+for _, d in ipairs(root:GetDescendants()) do
+local cn = d.ClassName
+if cn == "TextLabel" or cn == "TextButton" then
+snap[d] = d.Text
+end
+n = n + 1
+if n > 800 then
+break
+end
+end
+return snap
+end
+local COOLDOWN_WORDS = { "wait", "cooldown", "aguarde", "espere", "too fast" }
+local INVALID_WORDS = {
+"invalid", "inválido", "invalido", "not found", "não encontrado", "nao encontrado",
+"incorrect", "expired", "expirado", "already", "já resgat", "ja resgat",
+}
+local OK_WORDS = { "success", "redeemed", "claimed", "reward", "resgatado", "sucesso", "received", "recompensa" }
+local function classify(text)
+local l = Core.stripTags(text):lower()
+for _, k in ipairs(COOLDOWN_WORDS) do
+if l:find(k, 1, true) then
+return "COOLDOWN"
+end
+end
+for _, k in ipairs(INVALID_WORDS) do
+if l:find(k, 1, true) then
+return "INVALID"
+end
+end
+for _, k in ipairs(OK_WORDS) do
+if l:find(k, 1, true) then
+return "OK"
+end
+end
+return nil
+end
+local pendingSubmit = nil
+local toastVerdict, toastText, toastAt = nil, "", -math.huge
+local function onVerdict(verdict)
+if verdict == "OK" and cfg.manual and cfg.manualEndOnOk and core:getCode() == lastSubmitted then
+core:endRound() -- the next word starts a new code
+setCodeText("")
+end
+end
+local OBSERVE_STEP = 0.05
+local function observe(snap, live, prefix, seconds, since)
+local t0 = since or os.clock() -- answers from `since` on belong to this watch
+local deadline = os.clock() + seconds
+local firstNew, verdict
+local done = false
+while alive and live() and os.clock() < deadline and not done do
+task.wait(OBSERVE_STEP)
+if toastAt >= t0 then
+verdict, firstNew, done = toastVerdict, toastText, true -- answered by a toast (already handled)
+break
+end
+local root = codeWindow()
+if root then
+local n = 0
+for _, d in ipairs(root:GetDescendants()) do
+local cn = d.ClassName
+if cn == "TextLabel" or cn == "TextButton" then
+local tx = d.Text
+if tx ~= "" and snap[d] ~= tx then
+snap[d] = tx
+local v = classify(tx)
+if v then
+firstNew, verdict = tx, v
+done = true
+break
+else
+firstNew = firstNew or tx
+end
+end
+end
+n = n + 1
+if n > 800 then
+break
+end
+end
+end
+end
+if not alive or not live() then
+return -- a newer submit / round took over; do not overwrite its status
+end
+if done then
+onVerdict(verdict)
+end
+if not (core.locked or cfg.manual) then
+return
+end
+local line = prefix .. " -> " .. (verdict or "?")
+if firstNew then
+local short = trim(Core.stripTags(firstNew))
+if #short > 40 then
+short = short:sub(1, 40) .. "..."
+end
+line = line .. ": " .. short
+end
+setStatus(line)
+end
+local function clickButton(btn)
+local signals = { "Activated", "MouseButton1Click" }
+if type(getconnections) == "function" then
+for _, name in ipairs(signals) do
+local okS, sig = pcall(function()
+return btn[name]
+end)
+if okS and sig ~= nil then
+local okC, list = pcall(getconnections, sig)
+if okC and type(list) == "table" then
+local live = {}
+for _, c in ipairs(list) do
+local okE, en = pcall(function()
+return c.Enabled
+end)
+if not okE or en ~= false then
+live[#live + 1] = c
+end
+end
+if #live > 0 then
+for _, c in ipairs(live) do
+pcall(function()
+if c.Fire then
+c:Fire()
+elseif c.Function then
+c.Function()
+end
+end)
+end
+return name
+end
+end
+end
+end
+elseif type(firesignal) == "function" then
+for _, name in ipairs(signals) do
+if pcall(function()
+firesignal(btn[name])
+end) then
+return name
+end
+end
+end
+local okV, vim = pcall(function()
+return game:GetService("VirtualInputManager")
+end)
+if okV and vim then
+local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+local sg = btn:FindFirstAncestorWhichIsA("ScreenGui")
+if not (sg and sg.IgnoreGuiInset) then
+pos = pos + Vector2.new(0, GuiService:GetGuiInset().Y)
+end
+local ok = pcall(function()
+vim:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+task.wait(0.03)
+vim:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+end)
+if ok then
+return "VirtualInputManager"
+end
+end
+return nil
+end
+local function fire(code)
+local box = getBox()
+if not box then
+return nil, "sem caixa"
+end
+local btn = getButton(box, false)
+pcall(function()
+box.Text = code
+end)
+if cfg.submitDelay >= 0.016 then
+task.wait(cfg.submitDelay) -- the scheduler cannot wait less than a frame: smaller = no wait
+end
+if btn then
+local prevCode, prevAt = lastSubmitted, lastSubmitAt
+lastSubmitted, lastSubmitAt = code, os.clock()
+if clickButton(btn) then
+return "SUBMITTED " .. code
+end
+lastSubmitted, lastSubmitAt = prevCode, prevAt
+return nil, "sem método de clique"
+end
+pcall(function()
+box:CaptureFocus()
+end)
+pcall(function()
+box:ReleaseFocus(true)
+end)
+return "sem botão — use PICK BUTTON"
+end
+local obsToken = 0
+local function doSubmit(code)
+if submitting then
+pendingSubmit = code
+return
+end
+submitting = true
+obsToken = obsToken + 1
+local token = obsToken
+local since = os.clock()
+local okS, snap = pcall(snapshotWindow)
+if not okS then
+snap = {}
+end
+local okF, prefix, why = pcall(fire, code)
+submitting = false -- never left set, whatever happened above
+if not okF then
+setStatus("erro no submit: " .. tostring(prefix):sub(1, 70))
+prefix = nil
+why = nil
+end
+if not prefix then
+if why then
+setStatus(why)
+end
+else
+setStatus(prefix)
+task.spawn(observe, snap, function()
+return token == obsToken
+end, prefix, 3, since)
+end
+local nxt = pendingSubmit
+if nxt then
+pendingSubmit = nil
+task.spawn(doSubmit, nxt)
+end
+end
+local function apply(res, src)
+local ev = res.event
+if ev == "dup" or ev == "locked" or ev == "other" then
+return
+end
+setCodeText(res.box)
+if ev == "empty" then
+return
+end
+local boxOk = true
+if cfg.autoRedeem or cfg.manual then -- manual mode always copies every word into the box
+boxOk = writeBox(res.box)
+end
+local base
+if res.count > 0 then
+base = string.format("%s %d/%s", src, res.count, res.n == math.huge and "inf" or tostring(res.n))
+if res.censored then
+base = base .. " · CENSURADO"
+end
+else
+base = "CENSURADO"
+end
+if not boxOk then
+base = base .. " · sem caixa"
+end
+setStatus(base)
+if ev == "submit" and res.submit then
+task.spawn(doSubmit, res.submit)
+end
+end
+local function ingest(text, src)
+if not alive or type(text) ~= "string" then
+return
+end
+lastIn = src .. " " .. text:sub(1, 16)
+local ok, res = pcall(core.feed, core, text, os.clock(), src)
+if not ok then
+setStatus("erro core: " .. tostring(res))
+return
+end
+apply(res, src)
+end
+local playerIdx = {} -- lowercase Name / DisplayName of every player seen (feed rows naming someone else, ANY SENDER prefixes)
+local function indexPlayer(p)
+playerIdx[p.Name:lower()] = true
+playerIdx[p.DisplayName:lower()] = true
+end
+local function sourceOk(plr)
+if cfg.anySender then
+return true
+end
+if not plr then
+return false
+end
+if Core.matchName(plr.Name, cfg.sources) then
+return true
+end
+return cfg.matchDisplayName and (Core.matchName(plr.DisplayName, cfg.sources)) or false
+end
+local okVer, chatVer = pcall(function()
+return TextChatService.ChatVersion
+end)
+local useTCS = okVer and chatVer == Enum.ChatVersion.TextChatService
+pathName = useTCS and "TCS" or "Chatted"
+if useTCS then
+local seenIds, seenCount = {}, 0
+local function onTcsMessage(msg)
+if not alive or not cfg.captureChat then
+return
+end
+local id = msg.MessageId
+if id and id ~= "" then
+if seenIds[id] then
+return
+end
+seenIds[id] = true
+seenCount = seenCount + 1
+if seenCount > 400 then
+seenIds, seenCount = {}, 0
+end
+end
+stats.chatSeen = stats.chatSeen + 1
+local ts = msg.TextSource
+local accepted
+if ts then
+accepted = sourceOk(Players:GetPlayerByUserId(ts.UserId))
+else
+accepted = cfg.anySender -- system / unattributed message: sender unknown
+end
+if accepted then
+stats.chatSrc = stats.chatSrc + 1
+ingest(msg.Text, "chat")
+end
+refreshStatus()
+end
+local okMsg, c = pcall(function()
+return TextChatService.MessageReceived:Connect(onTcsMessage)
+end)
+if okMsg and c then
+track(c)
+end
+pcall(function()
+local folder = TextChatService:FindFirstChild("TextChannels")
+if not folder then
+return
+end
+local function hookChannel(ch)
+if ch:IsA("TextChannel") then
+local ok, conn = pcall(function()
+return ch.MessageReceived:Connect(onTcsMessage)
+end)
+if ok and conn then
+track(conn)
+end
+end
+end
+for _, ch in ipairs(folder:GetChildren()) do
+hookChannel(ch)
+end
+track(folder.ChildAdded:Connect(hookChannel))
+end)
+else
+local function hookChat(plr)
+track(plr.Chatted:Connect(function(message)
+if not alive or not cfg.captureChat then
+return
+end
+stats.chatSeen = stats.chatSeen + 1
+if sourceOk(plr) then
+stats.chatSrc = stats.chatSrc + 1
+ingest(message, "chat")
+end
+refreshStatus()
+end))
+end
+for _, p in ipairs(Players:GetPlayers()) do
+hookChat(p)
+end
+track(Players.PlayerAdded:Connect(hookChat))
+end
+for _, p in ipairs(Players:GetPlayers()) do
+indexPlayer(p)
+end
+track(Players.PlayerAdded:Connect(indexPlayer))
+local GAME_RESPONSES = {
+"wait before", "already", "redeemed", "expired", "invalid", "inválido", "not found", "não encontrado", "incorrect",
+}
+local HOT_LIMIT = 10 -- more text changes than this inside 1 s: timer/money label, unhooked for good
+local LBL = setmetatable({}, { __mode = "k" }) -- label -> record (connections, last text, cached row)
+local nameLabels = setmetatable({}, { __mode = "k" }) -- labels whose text is exactly a source name
+local function isSourceName(s)
+if cfg.anySender then
+return playerIdx[Core.normalizeName(s):lower()] == true
+end
+return (Core.matchName(s, cfg.sources))
+end
+local function splitPrefix(plain)
+if cfg.anySender then
+local name, rest = plain:match("^%s*@?([^:]-)%s*:%s*(.*)$")
+if name and name ~= "" and playerIdx[name:lower()] then
+return rest, true
+end
+return plain, false
+end
+return Core.stripSender(plain, cfg.sources)
+end
+local function countTexts(root, limit)
+local n = 0
+local function walk(o, depth)
+if depth > 6 then
+return
+end
+for _, ch in ipairs(o:GetChildren()) do
+local cn = ch.ClassName
+if (cn == "TextLabel" or cn == "TextButton") and ch.Text:find("%S") then
+n = n + 1
+end
+if n > limit then
+return
+end
+walk(ch, depth + 1)
+if n > limit then
+return
+end
+end
+end
+walk(root, 0)
+return n
+end
+local function rowOf(label)
+local best, cur = label, label
+for _ = 1, 4 do
+local p = cur.Parent
+if not p or not p:IsA("GuiObject") then
+break
+end
+if countTexts(p, 3) > 3 then
+break
+end
+best, cur = p, p
+end
+return best
+end
+local function soloRow(label)
+local best, cur = label, label
+for _ = 1, 4 do
+local p = cur.Parent
+if not p or not p:IsA("GuiObject") then
+break
+end
+if countTexts(p, 1) > 1 then
+break
+end
+best, cur = p, p
+end
+return best
+end
+local function inspectRow(label, rec)
+local now = os.clock()
+local row = rec.row
+if not row or now - (rec.rowT or 0) > 2 or not alivePlayerGui(row) then
+row = rowOf(label)
+rec.row, rec.rowT = row, now
+end
+local named, avatar, other = false, false, false
+for nl in pairs(nameLabels) do
+if nl ~= label and nl:IsDescendantOf(row) then
+if isSourceName(trim(Core.stripTags(nl.Text))) then
+named = true
+break
+end
+nameLabels[nl] = nil
+end
+end
+local function visit(o)
+local cn = o.ClassName
+if (cn == "ImageLabel" or cn == "ImageButton") and o.Image ~= "" then
+avatar = true
+end
+if isSourceName(o.Name) then
+named = true
+elseif playerIdx[o.Name:lower()] then
+other = true
+end
+if o ~= label and (cn == "TextLabel" or cn == "TextButton") then
+local t = trim(Core.stripTags(o.Text))
+if t ~= "" and #t <= 24 and not isSourceName(t) and playerIdx[t:lower()] then
+other = true
+end
+end
+end
+local solo = soloRow(label)
+visit(solo)
+local n = 0
+for _, d in ipairs(solo:GetDescendants()) do
+visit(d)
+n = n + 1
+if n > 60 then
+break
+end
+end
+return named, avatar, other
+end
+local function inBannerZone(label)
+local zones = cfg.bannerRows
+if type(zones) ~= "table" or #zones == 0 then
+return true -- no list: any row may be learned
+end
+local p = label.Parent
+local depth = 0
+while p and depth < 40 do
+local n = string.lower(p.Name)
+for _, z in ipairs(zones) do
+if n == string.lower(z) then
+return true
+end
+end
+p = p.Parent
+depth = depth + 1
+end
+return false
+end
+local function isBannerWord(plain, maxWords, learned)
+local n = 0
+for token in plain:gmatch("%S+") do
+n = n + 1
+if n > maxWords then
+return false
+end
+if cfg.bannerLettersOnly then
+local okTok
+if learned then
+okTok = token:match("^[%w'%-]+$") ~= nil
+else
+okTok = token:match("^[%a'%-]+$") ~= nil
+or (cfg.manual and type(cfg.bannerRows) == "table" and #cfg.bannerRows > 0 and token:match("^%d+$") ~= nil)
+end
+if not okTok then
+return false
+end
+elseif not token:find("%w") then
+return false
+end
+end
+return n > 0
+end
+local lockedRows = setmetatable({}, { __mode = "k" }) -- row parent -> { [row name] = true }
+local rowBursts = setmetatable({}, { __mode = "k" }) -- row parent -> { [row name] = { {text, t}, ... } }
+local function rowKey(label)
+local solo = soloRow(label)
+return solo.Parent, solo.Name
+end
+local function isLockedRow(parent, name)
+return parent ~= nil and lockedRows[parent] ~= nil and lockedRows[parent][name] == true
+end
+local function lockRow(parent, name)
+if not parent then
+return
+end
+lockedRows[parent] = lockedRows[parent] or {}
+lockedRows[parent][name] = true
+lockNote = tostring(parent.Name) .. "/" .. tostring(name)
+end
+local function noteBurst(parent, name, text, now)
+if not parent then
+return nil
+end
+local byName = rowBursts[parent]
+if not byName then
+byName = {}
+rowBursts[parent] = byName
+end
+local list = byName[name]
+if not list then
+list = {}
+byName[name] = list
+end
+while #list > 0 and now - list[1].t > 10 do
+table.remove(list, 1)
+end
+local seen = false
+for _, e in ipairs(list) do
+if e.text == text then
+seen = true
+end
+end
+if not seen then
+list[#list + 1] = { text = text, t = now }
+end
+if #list >= cfg.bannerBurst then
+local out = {}
+for _, e in ipairs(list) do
+out[#out + 1] = e.text
+end
+byName[name] = nil
+return out
+end
+return nil
+end
+local function evaluate(label, rec, raw)
+if #raw > 600 then
+nameLabels[label] = nil
+return
+end
+local plain = trim(Core.stripTags(raw))
+if plain == "" or #plain > 200 then
+nameLabels[label] = nil
+return
+end
+if inOurGui(label) then
+return
+end
+local win = codeWindow()
+if win and label:IsDescendantOf(win) then
+nameLabels[label] = nil
+return
+end
+if isSourceName(plain) then
+nameLabels[label] = true -- label that is only the name: never a message itself
+return
+end
+nameLabels[label] = nil
+if lowerHas(plain, GAME_RESPONSES) then
+if os.clock() - lastSubmitAt <= 3.5 then
+local v = classify(plain)
+if v then
+toastVerdict, toastText, toastAt = v, plain, os.clock()
+onVerdict(v)
+end
+end
+return
+end
+local rest, had = splitPrefix(plain)
+if had then
+if rest ~= "" then
+stats.feedSeen, stats.feedSrc, diagNote = stats.feedSeen + 1, stats.feedSrc + 1, ""
+ingest(rest, "feed")
+end
+return
+end
+local named, avatar, other = inspectRow(label, rec)
+if not (named or (avatar and #plain <= 60)) then
+return
+end
+if not named and not inBannerZone(label) then
+stats.outside = stats.outside + 1 -- HUD / another UI: not a message
+return
+end
+local function accept(text)
+stats.feedSeen = stats.feedSeen + 1
+if named or cfg.anySender or (cfg.banner and not other) then
+stats.feedSrc, diagNote = stats.feedSrc + 1, ""
+ingest(text, "feed")
+elseif other then
+diagNote = "feed de outro jogador: " .. text:sub(1, 24)
+refreshStatus()
+else
+diagNote = "feed sem nome: " .. text:sub(1, 24) .. " (CFG.banner = false)"
+refreshStatus()
+end
+end
+local parent, rname = rowKey(label)
+local locked = isLockedRow(parent, rname)
+if not isBannerWord(plain, locked and cfg.bannerLockedWords or cfg.bannerMaxWords, locked) then
+return -- silent: HUD text (timers, money, toasts), not a message
+end
+if locked then
+accept(plain)
+return
+end
+local now = os.clock()
+local young = rec.born ~= nil and (now - rec.born) <= cfg.bannerGrace
+if young or rec.fromEmpty == true then
+lockRow(parent, rname)
+accept(plain)
+return
+end
+local replay = noteBurst(parent, rname, plain, now)
+if replay then
+lockRow(parent, rname)
+for _, text in ipairs(replay) do
+accept(text)
+end
+return
+end
+diagNote = "feed fixo ignorado: " .. plain:sub(1, 24)
+refreshStatus()
+end
+local function unhook(label)
+local rec = LBL[label]
+if rec then
+disconnect(rec.conn)
+disconnect(rec.dconn)
+LBL[label] = nil
+end
+nameLabels[label] = nil
+end
+local function onLabelText(label, rec)
+if not alive then
+return
+end
+local now = os.clock()
+if now - rec.wStart > 1 then
+rec.wStart, rec.n = now, 0
+end
+rec.n = rec.n + 1
+if rec.n > HOT_LIMIT then
+disconnect(rec.conn)
+rec.conn = nil
+nameLabels[label] = nil
+return
+end
+local text = label.Text
+if text == rec.t then
+return
+end
+rec.fromEmpty = (rec.t == "") -- a pooled banner label is blanked between messages
+rec.t = text
+evaluate(label, rec, text)
+end
+local function hookLabel(label, fresh)
+if LBL[label] or inOurGui(label) then
+return
+end
+local rec = { t = label.Text, wStart = os.clock(), n = 0, born = fresh and os.clock() or nil }
+LBL[label] = rec
+rec.conn = label:GetPropertyChangedSignal("Text"):Connect(function()
+onLabelText(label, rec)
+end)
+rec.dconn = label.Destroying:Connect(function()
+unhook(label)
+end)
+if rec.t ~= "" and #rec.t <= 200 and isSourceName(trim(Core.stripTags(rec.t))) then
+nameLabels[label] = true -- names are registered immediately, before any sibling is judged
+end
+if fresh and rec.t ~= "" then
+local text0 = rec.t
+task.defer(function()
+if alive and LBL[label] == rec and rec.t == text0 then
+evaluate(label, rec, text0)
+end
+end)
+end
+end
+local picking
+local function refreshPick()
+if uiPickBox then
+uiPickBox.Text = (picking == "box") and "CLICK BOX" or "PICK BOX"
+end
+if uiPickBtn then
+uiPickBtn.Text = (picking == "button") and "CLICK BTN" or "PICK BUTTON"
+end
+end
+local function startPick(kind)
+if picking == kind then
+picking = nil
+setStatus("pick cancelado")
+else
+picking = kind
+setStatus(kind == "box" and "clique na caixa de código" or "clique no botão de resgatar")
+end
+refreshPick()
+end
+local function pointerPos(input)
+if input.UserInputType == Enum.UserInputType.Touch then
+return Vector2.new(input.Position.X, input.Position.Y)
+end
+return UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
+end
+local function hitTest(p, kind)
+local inset = GuiService:GetGuiInset()
+local camera = workspace.CurrentCamera
+local vp = camera and camera.ViewportSize or Vector2.new(1920, 1080)
+local best, bestArea, loose, looseArea
+for _, d in ipairs(PlayerGui:GetDescendants()) do
+if d:IsA("GuiObject") and (kind ~= "box" or d:IsA("TextBox")) and not inOurGui(d) then
+local sg = d:FindFirstAncestorWhichIsA("ScreenGui")
+if sg then
+local px, py = p.X, p.Y
+if sg.IgnoreGuiInset then -- that ScreenGui's coordinates start at the physical screen corner
+px, py = px + inset.X, py + inset.Y
+end
+local ap, as = d.AbsolutePosition, d.AbsoluteSize
+if as.X > 0 and as.Y > 0 and px >= ap.X and px <= ap.X + as.X and py >= ap.Y and py <= ap.Y + as.Y and isVisible(d) then
+local area = as.X * as.Y
+if kind == "box" or d:IsA("GuiButton") then
+if not best or area < bestArea then
+best, bestArea = d, area
+end
+elseif area < vp.X * vp.Y * 0.4 then
+if not loose or area < looseArea then
+loose, looseArea = d, area
+end
+end
+end
+end
+end
+end
+return best or loose
+end
+local function applyPick(kind, input)
+local p = pointerPos(input)
+local hit = hitTest(p, kind)
+if not hit and input.UserInputType == Enum.UserInputType.Touch then
+hit = hitTest(p - GuiService:GetGuiInset(), kind) -- touch position may be in screen space
+end
+if not hit then
+setStatus("nada sob o ponteiro")
+return
+end
+if kind == "box" then
+pickedBox = hit
+setCachedBox(hit)
+setStatus("caixa: " .. hit.Name)
+else
+pickedButton = hit
+setStatus("botão: " .. hit.Name)
+end
+end
+local function overPanel(input)
+if not panel then
+return false
+end
+local p = pointerPos(input) + GuiService:GetGuiInset()
+local ap, as = panel.AbsolutePosition, panel.AbsoluteSize
+return p.X >= ap.X and p.X <= ap.X + as.X and p.Y >= ap.Y and p.Y <= ap.Y + as.Y
+end
+local function doClear()
+core:reset()
+obsToken = obsToken + 1
+pendingSubmit = nil
+local box = getBox()
+if box and box.Parent then
+pcall(function()
+box.Text = ""
+end)
+end
+setCodeText("")
+setStatus("limpo")
+end
+local TweenService = game:GetService("TweenService")
+local BG = Color3.fromRGB(16, 16, 22)
+local BAR = Color3.fromRGB(26, 26, 36)
+local PANEL = Color3.fromRGB(32, 32, 44)
+local TEXT = Color3.fromRGB(240, 240, 245)
+local ACCENT = Color3.fromRGB(0, 255, 140)
+local DANGER = Color3.fromRGB(255, 70, 90)
+local BTN = Color3.fromRGB(45, 45, 60)
+local function new(class, props, parent)
+local o = Instance.new(class)
+for k, v in pairs(props) do
+o[k] = v
+end
+if parent then
+o.Parent = parent
+end
+return o
+end
+local function shutdown()
+if not alive then
+return
+end
+alive = false
+obsToken = obsToken + 1
+for _, c in ipairs(conns) do
+disconnect(c)
+end
+conns = {}
+disconnect(guardConn)
+guardConn = nil
+for _, rec in pairs(LBL) do
+disconnect(rec.conn)
+disconnect(rec.dconn)
+end
+LBL = setmetatable({}, { __mode = "k" })
+nameLabels = setmetatable({}, { __mode = "k" })
+if ourGui then
+local g = ourGui
+ourGui = nil
+pcall(function()
+g:Destroy()
+end)
+end
+if ENV.CODE_SNIPER == handle then
+ENV.CODE_SNIPER = nil
+end
+end
+local armToggles = {} -- AUTO REDEEM, AUTO SUBMIT, MANUAL MODE: what the arm key switches together
+local manualToggle -- handle of the MANUAL MODE switch (it mirrors cfg.submitAfter = infinite)
+local function buildGui()
+local PILL, OPEN_W, OPEN_H = 45, 200, 292
+local gui = new("ScreenGui", {
+Name = "CodeSniper",
+ResetOnSpawn = false,
+IgnoreGuiInset = true,
+DisplayOrder = 1000,
+ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+panel = new("Frame", {
+Name = "Main",
+Size = UDim2.new(0, PILL, 0, PILL),
+Position = UDim2.new(0, 16, 0.5, -22),
+BackgroundColor3 = BG,
+ClipsDescendants = true,
+BorderSizePixel = 0,
+}, gui)
+new("UICorner", { CornerRadius = UDim.new(0, 10) }, panel)
+new("UIStroke", { Color = Color3.fromRGB(60, 60, 80), Thickness = 1 }, panel)
+local pill = new("TextButton", {
+Name = "Pill",
+Size = UDim2.new(1, 0, 1, 0),
+BackgroundTransparency = 1,
+Text = "SAB",
+TextColor3 = ACCENT,
+Font = Enum.Font.GothamBold,
+TextSize = 13,
+}, panel)
+local content = new("Frame", {
+Name = "Content",
+Size = UDim2.new(0, OPEN_W - 10, 0, OPEN_H - 10),
+Position = UDim2.new(0, 5, 0, 5),
+BackgroundTransparency = 1,
+Visible = false,
+}, panel)
+titleBar = new("Frame", { Name = "Title", Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = BAR, Active = true }, content)
+new("UICorner", { CornerRadius = UDim.new(0, 6) }, titleBar)
+new("TextLabel", {
+Size = UDim2.new(1, -62, 1, 0),
+Position = UDim2.new(0, 8, 0, 0),
+BackgroundTransparency = 1,
+Text = "SAB SNIPER",
+TextColor3 = ACCENT,
+Font = Enum.Font.GothamBold,
+TextSize = 11,
+TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local minBtn = new("TextButton", {
+Name = "Min",
+Size = UDim2.new(0, 28, 1, 0),
+Position = UDim2.new(1, -56, 0, 0),
+BackgroundTransparency = 1,
+Text = "-",
+TextColor3 = TEXT,
+Font = Enum.Font.GothamBold,
+TextSize = 14,
+}, titleBar)
+local closeBtn = new("TextButton", {
+Name = "Close",
+Size = UDim2.new(0, 28, 1, 0),
+Position = UDim2.new(1, -28, 0, 0),
+BackgroundTransparency = 1,
+Text = "X",
+TextColor3 = DANGER,
+Font = Enum.Font.GothamBold,
+TextSize = 12,
+}, titleBar)
+local body = new("Frame", {
+Name = "Body",
+Size = UDim2.new(1, 0, 1, -34),
+Position = UDim2.new(0, 0, 0, 34),
+BackgroundTransparency = 1,
+}, content)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+local function makeToggle(text, order, initial, onChange)
+local f = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = PANEL, LayoutOrder = order }, body)
+new("UICorner", { CornerRadius = UDim.new(0, 4) }, f)
+new("TextLabel", {
+Size = UDim2.new(1, -50, 1, 0),
+Position = UDim2.new(0, 8, 0, 0),
+BackgroundTransparency = 1,
+Text = text,
+TextColor3 = TEXT,
+Font = Enum.Font.Gotham,
+TextSize = 10,
+TextXAlignment = Enum.TextXAlignment.Left,
+}, f)
+local btn = new("TextButton", {
+Size = UDim2.new(0, 36, 0, 16),
+Position = UDim2.new(1, -42, 0.5, -8),
+BackgroundColor3 = ACCENT,
+Text = "ON",
+TextColor3 = BG,
+Font = Enum.Font.GothamBold,
+TextSize = 9,
+AutoButtonColor = false,
+}, f)
+new("UICorner", { CornerRadius = UDim.new(0, 3) }, btn)
+local state = initial and true or false
+local function paint()
+btn.Text = state and "ON" or "OFF"
+btn.BackgroundColor3 = state and ACCENT or BTN
+btn.TextColor3 = state and BG or TEXT
+end
+paint()
+local handle = {}
+function handle.get()
+return state
+end
+function handle.set(v)
+v = v and true or false
+if v ~= state then
+state = v
+paint()
+onChange(v)
+end
+end
+function handle.show(v) -- repaint only: the owner of the value already changed it
+state = v and true or false
+paint()
+end
+track(btn.Activated:Connect(function()
+handle.set(not state)
+end))
+return handle
+end
+armToggles[#armToggles + 1] = makeToggle("AUTO REDEEM", 1, cfg.autoRedeem, function(v)
+cfg.autoRedeem = v
+if v and core:isOpen(os.clock()) then
+writeBox(core:getCode())
+end
+end)
+armToggles[#armToggles + 1] = makeToggle("AUTO SUBMIT", 2, cfg.autoSubmit, function(v)
+core:setAutoSubmit(v)
+end)
+local sa = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = PANEL, LayoutOrder = 3 }, body)
+new("UICorner", { CornerRadius = UDim.new(0, 4) }, sa)
+new("TextLabel", {
+Size = UDim2.new(1, -80, 1, 0),
+Position = UDim2.new(0, 8, 0, 0),
+BackgroundTransparency = 1,
+Text = "SUBMIT AFTER",
+TextColor3 = TEXT,
+Font = Enum.Font.Gotham,
+TextSize = 9,
+TextXAlignment = Enum.TextXAlignment.Left,
+}, sa)
+local function stepButton(text, x)
+local b = new("TextButton", {
+Size = UDim2.new(0, 18, 0, 18),
+Position = UDim2.new(1, x, 0.5, -9),
+BackgroundColor3 = BTN,
+Text = text,
+TextColor3 = TEXT,
+Font = Enum.Font.GothamBold,
+TextSize = 12,
+}, sa)
+new("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+return b
+end
+local minus = stepButton("-", -66)
+uiN = new("TextLabel", {
+Size = UDim2.new(0, 20, 1, 0),
+Position = UDim2.new(1, -44, 0, 0),
+BackgroundTransparency = 1,
+Text = "",
+TextColor3 = ACCENT,
+Font = Enum.Font.GothamBold,
+TextSize = 11,
+}, sa)
+local plus = stepButton("+", -20)
+local function syncN()
+local inf = cfg.submitAfter == math.huge
+uiN.Text = inf and "INF" or tostring(cfg.submitAfter)
+uiN.TextSize = inf and 9 or 11
+if manualToggle then
+manualToggle.show(cfg.manual)
+end
+end
+syncN()
+local function changeN(delta)
+local cur = cfg.submitAfter
+local target
+if cur == math.huge then
+target = delta > 0 and math.huge or 5
+elseif cur + delta > 5 then
+target = math.huge
+else
+target = cur + delta
+end
+core:setSubmitAfter(target)
+syncN()
+setCodeText(core:getCode())
+if cfg.submitAfter == math.huge then
+setStatus("SUBMIT AFTER = INF (manual: 1 submit por word)")
+else
+setStatus("N = " .. cfg.submitAfter .. " (rodada limpa)")
+end
+end
+track(minus.Activated:Connect(function()
+changeN(-1)
+end))
+track(plus.Activated:Connect(function()
+changeN(1)
+end))
+manualToggle = makeToggle("MANUAL MODE", 4, cfg.manual, function(v)
+core:setManual(v)
+syncN()
+setCodeText(core:getCode()) -- the buffer stays
+setStatus(v and "MANUAL: submit after INF, 1 submit por word" or ("modo normal, N = " .. cfg.submitAfter))
+end)
+armToggles[#armToggles + 1] = manualToggle
+local actFrame = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = 7 }, body)
+new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4) }, actFrame)
+local function actionButton(text, color)
+local b = new("TextButton", {
+Size = UDim2.new(1 / 3, -3, 1, 0),
+BackgroundColor3 = color,
+Text = text,
+TextColor3 = TEXT,
+Font = Enum.Font.GothamBold,
+TextScaled = true,
+}, actFrame)
+new("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+new("UITextSizeConstraint", { MaxTextSize = 9, MinTextSize = 6 }, b)
+new("UIPadding", { PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 2) }, b)
+return b
+end
+uiPickBox = actionButton("PICK BOX", BTN)
+uiPickBtn = actionButton("PICK BUTTON", BTN)
+local clearBtn = actionButton("CLEAR [" .. cfg.keyClear .. "]", DANGER)
+track(uiPickBox.Activated:Connect(function()
+startPick("box")
+end))
+track(uiPickBtn.Activated:Connect(function()
+startPick("button")
+end))
+track(clearBtn.Activated:Connect(doClear))
+local stFrame = new("Frame", {
+Size = UDim2.new(1, 0, 0, 76),
+BackgroundColor3 = Color3.fromRGB(10, 10, 15),
+LayoutOrder = 8,
+}, body)
+new("UICorner", { CornerRadius = UDim.new(0, 4) }, stFrame)
+uiStatus = new("TextLabel", {
+Size = UDim2.new(1, -10, 1, -10),
+Position = UDim2.new(0, 5, 0, 5),
+BackgroundTransparency = 1,
+Text = statusText,
+TextColor3 = Color3.fromRGB(140, 140, 155),
+Font = Enum.Font.Code,
+TextSize = 9,
+TextXAlignment = Enum.TextXAlignment.Left,
+TextYAlignment = Enum.TextYAlignment.Top,
+TextWrapped = true,
+}, stFrame)
+local bf = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = PANEL, LayoutOrder = 9 }, body)
+new("UICorner", { CornerRadius = UDim.new(0, 4) }, bf)
+uiCode = new("TextLabel", {
+Size = UDim2.new(1, -10, 1, 0),
+Position = UDim2.new(0, 5, 0, 0),
+BackgroundTransparency = 1,
+Text = "",
+TextColor3 = ACCENT,
+Font = Enum.Font.Code,
+TextSize = 10,
+TextScaled = true,
+TextXAlignment = Enum.TextXAlignment.Left,
+}, bf)
+new("UITextSizeConstraint", { MaxTextSize = 10, MinTextSize = 6 }, uiCode)
+local isOpen, isAnimating = false, false
+local function setOpen(open)
+if isAnimating or open == isOpen then
+return
+end
+isAnimating, isOpen = true, open
+local ap = panel.AbsolutePosition
+local camera = workspace.CurrentCamera
+local vp = camera and camera.ViewportSize or Vector2.new(1920, 1080)
+local goal
+if open then
+pill.Visible, content.Visible = false, true
+goal = {
+Size = UDim2.new(0, OPEN_W, 0, OPEN_H),
+Position = UDim2.new(
+0, math.max(4, math.min(ap.X, vp.X - OPEN_W - 4)),
+0, math.max(4, math.min(ap.Y, vp.Y - OPEN_H - 4))
+),
+}
+else
+goal = { Size = UDim2.new(0, PILL, 0, PILL), Position = UDim2.new(0, ap.X, 0, ap.Y) }
+end
+local function finish()
+if not isOpen then
+pill.Visible, content.Visible = true, false
+end
+isAnimating = false
+end
+local okT = pcall(function()
+local tw = TweenService:Create(
+panel,
+TweenInfo.new(0.25, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+goal
+)
+local c
+c = tw.Completed:Connect(function()
+if c then
+c:Disconnect()
+end
+finish()
+end)
+tw:Play()
+end)
+if not okT then
+panel.Size, panel.Position = goal.Size, goal.Position
+finish()
+end
+end
+local dragging, dragStart, startPos, dragInput = false, nil, nil, nil
+local moved, suppress = false, false
+local function startDrag(input)
+local ut = input.UserInputType
+if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then
+dragging, dragInput, moved, suppress = true, input, false, false
+dragStart, startPos = input.Position, panel.Position
+local c
+c = input.Changed:Connect(function()
+if input.UserInputState == Enum.UserInputState.End then
+dragging = false
+suppress = moved -- a drag must not count as a tap on the pill
+if c then
+c:Disconnect()
+end
+end
+end)
+end
+end
+track(pill.InputBegan:Connect(startDrag))
+track(titleBar.InputBegan:Connect(startDrag))
+track(UserInputService.InputChanged:Connect(function(input)
+if not dragging or not dragStart then
+return
+end
+local ut = input.UserInputType
+local mine = (ut == Enum.UserInputType.MouseMovement and dragInput.UserInputType == Enum.UserInputType.MouseButton1)
+or input == dragInput
+if not mine then
+return
+end
+local d = input.Position - dragStart
+if d.Magnitude > 8 then
+moved = true
+end
+local x, y = startPos.X.Offset + d.X, startPos.Y.Offset + d.Y
+local camera = workspace.CurrentCamera
+if camera then
+local vp = camera.ViewportSize
+x = math.max(0, math.min(x, vp.X - 40))
+y = math.max(0, math.min(y, vp.Y - 40))
+end
+panel.Position = UDim2.new(startPos.X.Scale, x, startPos.Y.Scale, y)
+end))
+track(pill.Activated:Connect(function()
+if suppress then
+suppress = false
+return
+end
+setOpen(true)
+end))
+track(minBtn.Activated:Connect(function()
+setOpen(false)
+end))
+track(closeBtn.Activated:Connect(shutdown))
+return gui
+end
+local function mountGui(gui)
+local function try(getParent)
+local ok = pcall(function()
+gui.Parent = getParent()
+end)
+return ok and gui.Parent ~= nil
+end
+if type(gethui) == "function" and try(gethui) then
+return
+end
+if try(function()
+return game:GetService("CoreGui")
+end) then
+return
+end
+gui.Parent = PlayerGui
+end
+ourGui = buildGui()
+mountGui(ourGui)
+setStatus(
+"IDLE · "
+.. (cfg.anySender and "qualquer remetente" or ("banner " .. table.concat(cfg.sources, ", ")))
+.. (cfg.captureChat and " + chat" or "")
+.. " · " .. cfg.keyArm .. " arma · " .. cfg.keyClear .. " limpa"
+)
+setCodeText("")
+refreshPick()
+local function armAll()
+local allOn = true
+for _, t in ipairs(armToggles) do
+if not t.get() then
+allOn = false
+end
+end
+for _, t in ipairs(armToggles) do
+t.set(not allOn)
+end
+setStatus(allOn and "DESARMADO" or "ARMADO: auto redeem + manual + auto submit")
+end
+local function keyOf(name)
+local ok, k = pcall(function()
+return Enum.KeyCode[name]
+end)
+return ok and k or nil
+end
+local keyArm, keyClear = keyOf(cfg.keyArm), keyOf(cfg.keyClear)
+track(UserInputService.InputBegan:Connect(function(input, processed)
+if not alive then
+return
+end
+local ut = input.UserInputType
+if picking and (ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch) then
+if overPanel(input) then
+return -- click on our own panel (cancel / other button) is not a pick
+end
+local kind = picking
+picking = nil
+refreshPick()
+applyPick(kind, input)
+return
+end
+if ut == Enum.UserInputType.Keyboard and UserInputService:GetFocusedTextBox() == nil then
+if keyClear ~= nil and input.KeyCode == keyClear then
+doClear()
+elseif keyArm ~= nil and input.KeyCode == keyArm then
+armAll()
+end
+end
+end))
+track(PlayerGui.DescendantAdded:Connect(function(inst)
+if not alive then
+return
+end
+local cn = inst.ClassName
+if cn == "TextLabel" then
+hookLabel(inst, true)
+elseif cn == "TextBox" then
+noteBox(inst)
+end
+end))
+task.spawn(function()
+local list = PlayerGui:GetDescendants()
+for i, d in ipairs(list) do
+if not alive then
+return
+end
+local cn = d.ClassName
+if cn == "TextLabel" then
+hookLabel(d, false)
+elseif cn == "TextBox" then
+noteBox(d)
+end
+if i % 250 == 0 then
+task.wait()
+end
+end
+end)
+handle = { shutdown = shutdown }
+ENV.CODE_SNIPER = handle
+pcall(function()
+warn("[CodeSniper] pronto")
+end)
+end)
+if not startupOk then
+pcall(function()
+warn("[CodeSniper] ERRO: " .. tostring(startupErr))
+end)
+pcall(function()
+local gui = Instance.new("ScreenGui")
+gui.Name = "CodeSniperError"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 1001
+local box = Instance.new("TextLabel")
+box.Size = UDim2.new(0, 360, 0, 90)
+box.Position = UDim2.new(0, 10, 0, 60)
+box.BackgroundColor3 = Color3.fromRGB(40, 10, 14)
+box.TextColor3 = Color3.fromRGB(255, 110, 120)
+box.TextWrapped = true
+box.TextSize = 11
+box.TextXAlignment = Enum.TextXAlignment.Left
+box.TextYAlignment = Enum.TextYAlignment.Top
+box.Text = "CodeSniper: erro ao iniciar\n" .. tostring(startupErr)
+box.Parent = gui
+local okHui, hui = pcall(function()
+return gethui()
+end)
+gui.Parent = (okHui and hui) or game:GetService("CoreGui")
+end)
+end
+return Core
